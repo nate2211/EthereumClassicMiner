@@ -1,0 +1,378 @@
+#pragma OPENCL EXTENSION cl_khr_byte_addressable_store : enable
+
+#define FNV_PRIME               0x01000193u
+
+#define ETHASH_HASH_BYTES       64u
+#define ETHASH_MIX_BYTES        128u
+#define ETHASH_HASH_WORDS       (ETHASH_HASH_BYTES / 4u)   /* 16 */
+#define ETHASH_MIX_WORDS        (ETHASH_MIX_BYTES / 4u)    /* 32 */
+#define ETHASH_ACCESSES         64u
+#define ETHASH_PAGE_ITEMS       (ETHASH_MIX_BYTES / ETHASH_HASH_BYTES) /* 2 */
+#define ETHASH_DATASET_PARENTS  256u
+
+#define KECCAKF_ROUNDS          24u
+
+inline uint fnv1_u32(uint x, uint y)
+{
+    return (x * FNV_PRIME) ^ y;
+}
+
+inline int hash_meets_target_be32(const uchar hash32[32], __global const uchar* target32)
+{
+    for (int i = 0; i < 32; ++i)
+    {
+        uchar h = hash32[i];
+        uchar t = target32[i];
+        if (h < t) return 1;
+        if (h > t) return 0;
+    }
+    return 1;
+}
+
+inline uint load_u32_le_private(const __private uchar* p)
+{
+    return ((uint)p[0]) |
+           ((uint)p[1] << 8) |
+           ((uint)p[2] << 16) |
+           ((uint)p[3] << 24);
+}
+
+inline uint load_u32_le_global(const __global uchar* p)
+{
+    return ((uint)p[0]) |
+           ((uint)p[1] << 8) |
+           ((uint)p[2] << 16) |
+           ((uint)p[3] << 24);
+}
+
+inline void store_u32_le_private(uint v, __private uchar* p)
+{
+    p[0] = (uchar)(v & 0xFFu);
+    p[1] = (uchar)((v >> 8) & 0xFFu);
+    p[2] = (uchar)((v >> 16) & 0xFFu);
+    p[3] = (uchar)((v >> 24) & 0xFFu);
+}
+
+inline ulong rol64(ulong x, uint n)
+{
+    return (n == 0u) ? x : ((x << n) | (x >> (64u - n)));
+}
+
+__constant ulong KECCAKF_RNDC[24] = {
+    0x0000000000000001UL, 0x0000000000008082UL,
+    0x800000000000808aUL, 0x8000000080008000UL,
+    0x000000000000808bUL, 0x0000000080000001UL,
+    0x8000000080008081UL, 0x8000000000008009UL,
+    0x000000000000008aUL, 0x0000000000000088UL,
+    0x0000000080008009UL, 0x000000008000000aUL,
+    0x000000008000808bUL, 0x800000000000008bUL,
+    0x8000000000008089UL, 0x8000000000008003UL,
+    0x8000000000008002UL, 0x8000000000000080UL,
+    0x000000000000800aUL, 0x800000008000000aUL,
+    0x8000000080008081UL, 0x8000000000008080UL,
+    0x0000000080000001UL, 0x8000000080008008UL
+};
+
+__constant uint KECCAKF_ROTC[24] = {
+     1u,  3u,  6u, 10u, 15u, 21u, 28u, 36u,
+    45u, 55u,  2u, 14u, 27u, 41u, 56u,  8u,
+    25u, 43u, 62u, 18u, 39u, 61u, 20u, 44u
+};
+
+__constant uint KECCAKF_PILN[24] = {
+    10u,  7u, 11u, 17u, 18u,  3u,  5u, 16u,
+     8u, 21u, 24u,  4u, 15u, 23u, 19u, 13u,
+    12u,  2u, 20u, 14u, 22u,  9u,  6u,  1u
+};
+
+inline void keccak_f1600(__private ulong st[25])
+{
+    ulong bc[5];
+    ulong t;
+
+    for (uint round = 0; round < KECCAKF_ROUNDS; ++round)
+    {
+        for (uint i = 0; i < 5; ++i)
+            bc[i] = st[i] ^ st[i + 5] ^ st[i + 10] ^ st[i + 15] ^ st[i + 20];
+
+        for (uint i = 0; i < 5; ++i)
+        {
+            t = bc[(i + 4u) % 5u] ^ rol64(bc[(i + 1u) % 5u], 1u);
+            st[i]      ^= t;
+            st[i + 5]  ^= t;
+            st[i + 10] ^= t;
+            st[i + 15] ^= t;
+            st[i + 20] ^= t;
+        }
+
+        t = st[1];
+        for (uint i = 0; i < 24; ++i)
+        {
+            uint j = KECCAKF_PILN[i];
+            ulong tmp = st[j];
+            st[j] = rol64(t, KECCAKF_ROTC[i]);
+            t = tmp;
+        }
+
+        for (uint j = 0; j < 25; j += 5)
+        {
+            ulong s0 = st[j + 0];
+            ulong s1 = st[j + 1];
+            ulong s2 = st[j + 2];
+            ulong s3 = st[j + 3];
+            ulong s4 = st[j + 4];
+
+            st[j + 0] = s0 ^ ((~s1) & s2);
+            st[j + 1] = s1 ^ ((~s2) & s3);
+            st[j + 2] = s2 ^ ((~s3) & s4);
+            st[j + 3] = s3 ^ ((~s4) & s0);
+            st[j + 4] = s4 ^ ((~s0) & s1);
+        }
+
+        st[0] ^= KECCAKF_RNDC[round];
+    }
+}
+
+inline void keccak_digest_bytes(
+    const __private uchar* in_bytes,
+    uint in_len,
+    __private uchar* out_bytes,
+    uint out_len,
+    uint rate_bytes)
+{
+    ulong st[25];
+    for (uint i = 0; i < 25; ++i)
+        st[i] = 0UL;
+
+    for (uint i = 0; i < in_len; ++i)
+    {
+        uint lane = i >> 3;
+        uint sh = (i & 7u) * 8u;
+        st[lane] ^= ((ulong)in_bytes[i]) << sh;
+    }
+
+    {
+        uint lane = in_len >> 3;
+        uint sh = (in_len & 7u) * 8u;
+        st[lane] ^= ((ulong)0x01u) << sh;
+    }
+
+    {
+        uint last = rate_bytes - 1u;
+        uint lane = last >> 3;
+        uint sh = (last & 7u) * 8u;
+        st[lane] ^= ((ulong)0x80u) << sh;
+    }
+
+    keccak_f1600(st);
+
+    for (uint i = 0; i < out_len; ++i)
+    {
+        uint lane = i >> 3;
+        uint sh = (i & 7u) * 8u;
+        out_bytes[i] = (uchar)((st[lane] >> sh) & 0xFFUL);
+    }
+}
+
+inline void keccak_512_40(const __private uchar in40[40], __private uchar out64[64])
+{
+    keccak_digest_bytes(in40, 40u, out64, 64u, 72u);
+}
+
+inline void keccak_512_64(const __private uchar in64[64], __private uchar out64[64])
+{
+    keccak_digest_bytes(in64, 64u, out64, 64u, 72u);
+}
+
+inline void keccak_256_96(const __private uchar in96[96], __private uchar out32[32])
+{
+    keccak_digest_bytes(in96, 96u, out32, 32u, 136u);
+}
+
+inline void load_cache_item_words(
+    __global const uchar* cache_bytes,
+    ulong cache_items,
+    uint item_index,
+    __private uint* out_words16)
+{
+    if (cache_items == 0UL)
+    {
+        for (uint i = 0; i < ETHASH_HASH_WORDS; ++i)
+            out_words16[i] = 0u;
+        return;
+    }
+
+    uint idx = item_index % (uint)cache_items;
+    __global const uchar* p = cache_bytes + ((ulong)idx * (ulong)ETHASH_HASH_BYTES);
+
+    for (uint i = 0; i < ETHASH_HASH_WORDS; ++i)
+        out_words16[i] = load_u32_le_global(p + (ulong)(i * 4u));
+}
+
+inline void keccak_words_512(__private uint* words16)
+{
+    uchar tmp_in[64];
+    uchar tmp_out[64];
+
+    for (uint i = 0; i < ETHASH_HASH_WORDS; ++i)
+        store_u32_le_private(words16[i], tmp_in + (i * 4u));
+
+    keccak_512_64(tmp_in, tmp_out);
+
+    for (uint i = 0; i < ETHASH_HASH_WORDS; ++i)
+        words16[i] = load_u32_le_private(tmp_out + (i * 4u));
+}
+
+inline void calculate_dataset_item_words(
+    __global const uchar* cache_bytes,
+    ulong cache_items,
+    uint seed_index,
+    __private uint* out_words16)
+{
+    uint mix[ETHASH_HASH_WORDS];
+    uint parent_words[ETHASH_HASH_WORDS];
+
+    load_cache_item_words(cache_bytes, cache_items, seed_index, mix);
+    mix[0] ^= seed_index;
+    keccak_words_512(mix);
+
+    for (uint j = 0; j < ETHASH_DATASET_PARENTS; ++j)
+    {
+        uint parent = fnv1_u32(seed_index ^ j, mix[j & (ETHASH_HASH_WORDS - 1u)]) % (uint)cache_items;
+        load_cache_item_words(cache_bytes, cache_items, parent, parent_words);
+
+        for (uint w = 0; w < ETHASH_HASH_WORDS; ++w)
+            mix[w] = fnv1_u32(mix[w], parent_words[w]);
+    }
+
+    keccak_words_512(mix);
+
+    for (uint i = 0; i < ETHASH_HASH_WORDS; ++i)
+        out_words16[i] = mix[i];
+}
+
+inline void calculate_dataset_page_words(
+    __global const uchar* cache_bytes,
+    ulong cache_items,
+    uint page_index,
+    __private uint* out_words32)
+{
+    uint seed0 = page_index * 2u;
+    uint seed1 = seed0 + 1u;
+
+    calculate_dataset_item_words(cache_bytes, cache_items, seed0, out_words32 + 0u);
+    calculate_dataset_item_words(cache_bytes, cache_items, seed1, out_words32 + ETHASH_HASH_WORDS);
+}
+
+__kernel void etc_hashimoto_scan(
+    __global const uchar* cache_bytes,
+    const ulong cache_size_bytes,
+    const ulong cache_items,
+    const ulong full_dataset_items,
+    __global const uchar* pow_hash32,
+    __global const uchar* seed_hash32,
+    __global const uchar* target32_be,
+    const ulong start_nonce,
+    const uint nonce_count,
+    const uint max_results,
+    __global uint* out_count,
+    __global ulong* out_nonces,
+    __global uchar* out_mix_digests32,
+    __global uchar* out_result_hashes32)
+{
+    uint gid = (uint)get_global_id(0);
+
+    if (gid >= nonce_count)
+        return;
+
+    if (cache_items == 0UL)
+        return;
+    if (cache_size_bytes < cache_items * (ulong)ETHASH_HASH_BYTES)
+        return;
+    if (full_dataset_items < 2UL)
+        return;
+
+    (void)seed_hash32;
+
+    uint rows = (uint)(full_dataset_items / (ulong)ETHASH_PAGE_ITEMS);
+    if (rows == 0u)
+        return;
+
+    ulong nonce = start_nonce + (ulong)gid;
+
+    uchar seed_in[40];
+    uchar seed_bytes[64];
+
+    for (uint i = 0; i < 32u; ++i)
+        seed_in[i] = pow_hash32[i];
+
+    seed_in[32] = (uchar)( nonce        & 0xFFUL);
+    seed_in[33] = (uchar)((nonce >>  8) & 0xFFUL);
+    seed_in[34] = (uchar)((nonce >> 16) & 0xFFUL);
+    seed_in[35] = (uchar)((nonce >> 24) & 0xFFUL);
+    seed_in[36] = (uchar)((nonce >> 32) & 0xFFUL);
+    seed_in[37] = (uchar)((nonce >> 40) & 0xFFUL);
+    seed_in[38] = (uchar)((nonce >> 48) & 0xFFUL);
+    seed_in[39] = (uchar)((nonce >> 56) & 0xFFUL);
+
+    keccak_512_40(seed_in, seed_bytes);
+
+    uint seed_head = load_u32_le_private(seed_bytes + 0);
+
+    uint mix[ETHASH_MIX_WORDS];
+    for (uint i = 0; i < ETHASH_MIX_WORDS; ++i)
+        mix[i] = load_u32_le_private(seed_bytes + ((i & 15u) * 4u));
+
+    uint page_words[ETHASH_MIX_WORDS];
+    for (uint a = 0; a < ETHASH_ACCESSES; ++a)
+    {
+        uint parent = fnv1_u32(a ^ seed_head, mix[a & (ETHASH_MIX_WORDS - 1u)]) % rows;
+        calculate_dataset_page_words(cache_bytes, cache_items, parent, page_words);
+
+        for (uint w = 0; w < ETHASH_MIX_WORDS; ++w)
+            mix[w] = fnv1_u32(mix[w], page_words[w]);
+    }
+
+    uint cmix_words[8];
+    for (uint i = 0; i < 8u; ++i)
+    {
+        uint k = i * 4u;
+        cmix_words[i] = fnv1_u32(
+            fnv1_u32(
+                fnv1_u32(mix[k + 0u], mix[k + 1u]),
+                mix[k + 2u]),
+            mix[k + 3u]);
+    }
+
+    uchar cmix_bytes[32];
+    for (uint i = 0; i < 8u; ++i)
+        store_u32_le_private(cmix_words[i], cmix_bytes + i * 4u);
+
+    uchar final_in[96];
+    uchar result32[32];
+
+    for (uint i = 0; i < 64u; ++i)
+        final_in[i] = seed_bytes[i];
+    for (uint i = 0; i < 32u; ++i)
+        final_in[64u + i] = cmix_bytes[i];
+
+    keccak_256_96(final_in, result32);
+
+    if (hash_meets_target_be32(result32, target32_be))
+    {
+        uint slot = atom_inc((volatile __global uint*)out_count);
+        if (slot < max_results)
+        {
+            out_nonces[slot] = nonce;
+
+            __global uchar* mix_dst = out_mix_digests32 + ((ulong)slot * 32UL);
+            __global uchar* res_dst = out_result_hashes32 + ((ulong)slot * 32UL);
+
+            for (uint i = 0; i < 32u; ++i)
+            {
+                mix_dst[i] = cmix_bytes[i];
+                res_dst[i] = result32[i];
+            }
+        }
+    }
+}
