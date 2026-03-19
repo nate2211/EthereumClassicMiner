@@ -35,6 +35,7 @@ class EthereumClassicPoolConnection:
         self._send_lock = threading.Lock()
         self._pending_lock = threading.Lock()
         self._state_lock = threading.Lock()
+        self._rpc_lock = threading.Lock()
         self._stop = threading.Event()
 
         self._rpc_id = 1
@@ -65,12 +66,15 @@ class EthereumClassicPoolConnection:
         self._fatal_error = ""
         self._current_job_fingerprint = ""
         self._alive = False
+        self.session.connected = False
+        self.session.authorized = False
         self.on_status("connecting")
 
         raw = socket.create_connection(
             (self.config.host, int(self.config.port)),
             timeout=float(self.config.socket_timeout_s),
         )
+
         try:
             raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except Exception:
@@ -80,17 +84,25 @@ class EthereumClassicPoolConnection:
             ctx = ssl.create_default_context()
             raw = ctx.wrap_socket(raw, server_hostname=self.config.host)
 
+        self._configure_socket(raw)
         raw.settimeout(None)
-        self._sock = raw
-        self._alive = True
-        self.session.connected = True
+
+        with self._state_lock:
+            self._sock = raw
+            self._alive = True
+            self.session.connected = True
 
         self._reader_thread = threading.Thread(target=self._reader_loop, name="EtcPoolReader", daemon=True)
         self._reader_thread.start()
 
         self.on_log(f"[pool] connected host={self.config.host} port={self.config.port} tls={self.config.use_tls}")
-        self._authorize()
-        self._fetch_and_publish_work_once()
+
+        try:
+            self._authorize()
+            self._fetch_and_publish_work_once()
+        except Exception:
+            self.close()
+            raise
 
         self._poll_thread = threading.Thread(target=self._poll_work_loop, name="EtcPoolPoll", daemon=True)
         self._poll_thread.start()
@@ -98,13 +110,45 @@ class EthereumClassicPoolConnection:
         self._hashrate_thread = threading.Thread(target=self._hashrate_loop, name="EtcHashrateReport", daemon=True)
         self._hashrate_thread.start()
 
+    def _configure_socket(self, sock: socket.socket) -> None:
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except Exception:
+            return
+
+        idle_s = max(5, int(float(getattr(self.config, "keepalive_idle_s", 60.0))))
+        interval_s = max(1, int(float(getattr(self.config, "keepalive_interval_s", 15.0))))
+
+        try:
+            if hasattr(socket, "SIO_KEEPALIVE_VALS"):
+                sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, idle_s * 1000, interval_s * 1000))
+                self.on_log(
+                    f"[pool] tcp keepalive enabled idle={idle_s}s interval={interval_s}s (windows)"
+                )
+                return
+        except Exception:
+            pass
+
+        try:
+            if hasattr(socket, "TCP_KEEPIDLE"):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, idle_s)
+            if hasattr(socket, "TCP_KEEPINTVL"):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, interval_s)
+            if hasattr(socket, "TCP_KEEPCNT"):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 4)
+            self.on_log(
+                f"[pool] tcp keepalive enabled idle={idle_s}s interval={interval_s}s"
+            )
+        except Exception:
+            pass
+
     def _authorize(self) -> None:
         last_error = ""
-        attempts: list[list[str]] = []
 
         login = str(self.config.login or "").strip()
         password = str(self.config.password or "").strip()
 
+        attempts: list[list[str]] = []
         if password:
             attempts.append([login, password])
         attempts.append([login])
@@ -134,20 +178,7 @@ class EthereumClassicPoolConnection:
 
     def close(self) -> None:
         self._stop.set()
-        self._alive = False
-        self.session.connected = False
-
-        sock = self._sock
-        self._sock = None
-        if sock is not None:
-            try:
-                try:
-                    sock.shutdown(socket.SHUT_RDWR)
-                except Exception:
-                    pass
-                sock.close()
-            except Exception:
-                pass
+        self._mark_transport_dead("closed", emit_status=False, emit_log=False)
 
         current = threading.current_thread()
         for thread in (self._reader_thread, self._poll_thread, self._hashrate_thread):
@@ -166,7 +197,12 @@ class EthereumClassicPoolConnection:
 
     def submit(self, share: EtcCandidateShare, pow_hash_hex: str) -> SubmitResult:
         if self.config.dry_run_submissions:
-            return SubmitResult(accepted=False, status="dry-run", error="submission disabled by config", raw=None)
+            return SubmitResult(
+                accepted=False,
+                status="dry-run",
+                error="submission disabled by config",
+                raw=None,
+            )
 
         try:
             resp = self._rpc(
@@ -190,13 +226,19 @@ class EthereumClassicPoolConnection:
             return SubmitResult(accepted=False, status="error", error=str(exc), raw=None)
 
     def _poll_work_loop(self) -> None:
-        interval = max(0.05, float(self.config.work_poll_interval_s))
+        interval = max(0.10, float(self.config.work_poll_interval_s))
         while not self._stop.is_set():
             try:
+                if not self.alive:
+                    break
                 self._fetch_and_publish_work_once()
             except Exception as exc:
-                if not self._stop.is_set():
-                    self.on_log(f"[pool] work poll error: {exc}")
+                if self._stop.is_set():
+                    break
+                if not self.alive:
+                    break
+                self.on_log(f"[pool] work poll error: {exc}")
+
             if self._stop.wait(interval):
                 break
 
@@ -222,51 +264,113 @@ class EthereumClassicPoolConnection:
         interval = max(1.0, float(self.config.hashrate_report_interval_s))
         while not self._stop.is_set():
             try:
-                with self._state_lock:
-                    hps = max(0.0, float(self._last_reported_hashrate_hs))
-                if hps > 0.0:
-                    resp = self._rpc(
-                        "eth_submitHashrate",
-                        [hex(int(hps)), self._worker_id],
-                        timeout=float(self.config.rpc_timeout_s),
-                    )
-                    ok = bool(resp.get("result"))
-                    self.on_log(f"[pool] submitHashrate rate={int(hps)}H/s accepted={ok}")
+                if self.alive:
+                    with self._state_lock:
+                        hps = max(0.0, float(self._last_reported_hashrate_hs))
+                    if hps > 0.0:
+                        resp = self._rpc(
+                            "eth_submitHashrate",
+                            [hex(int(hps)), self._worker_id],
+                            timeout=float(self.config.rpc_timeout_s),
+                        )
+                        ok = bool(resp.get("result"))
+                        self.on_log(f"[pool] submitHashrate rate={int(hps)}H/s accepted={ok}")
             except Exception as exc:
-                if not self._stop.is_set():
-                    self.on_log(f"[pool] hashrate report failed: {exc}")
+                if self._stop.is_set():
+                    break
+                if not self.alive:
+                    break
+                self.on_log(f"[pool] hashrate report failed: {exc}")
+
             if self._stop.wait(interval):
                 break
 
     def _rpc(self, method: str, params: list, timeout: float) -> dict:
-        if self._sock is None:
-            raise RuntimeError("socket is not connected")
+        # Serialize RPC traffic on this socket. A lot of mining pool servers are happier
+        # when the client does not pipeline requests aggressively.
+        with self._rpc_lock:
+            sock = self._sock
+            if sock is None or not self.alive:
+                raise RuntimeError(self._fatal_error or "socket is not connected")
 
-        q: queue.Queue[dict] = queue.Queue(maxsize=1)
-        with self._pending_lock:
-            req_id = self._rpc_id
-            self._rpc_id += 1
-            self._pending[req_id] = q
-
-        payload = {"id": req_id, "jsonrpc": "2.0", "method": method, "params": params}
-        self._send_json(payload)
-
-        try:
-            msg = q.get(timeout=max(0.1, float(timeout)))
-            if not isinstance(msg, dict):
-                raise RuntimeError(f"invalid rpc response for {method}: {msg!r}")
-            return msg
-        finally:
+            q: queue.Queue[dict] = queue.Queue(maxsize=1)
             with self._pending_lock:
-                self._pending.pop(req_id, None)
+                req_id = self._rpc_id
+                self._rpc_id += 1
+                self._pending[req_id] = q
+
+            payload = {"id": req_id, "jsonrpc": "2.0", "method": method, "params": params}
+
+            try:
+                self._send_json(payload)
+                try:
+                    msg = q.get(timeout=max(0.1, float(timeout)))
+                except queue.Empty as exc:
+                    raise RuntimeError(f"{method} timed out after {float(timeout):.1f}s") from exc
+
+                if not isinstance(msg, dict):
+                    raise RuntimeError(f"invalid rpc response for {method}: {msg!r}")
+
+                if msg.get("__transport_error__"):
+                    raise RuntimeError(str(msg.get("error") or "transport error"))
+
+                return msg
+            finally:
+                with self._pending_lock:
+                    self._pending.pop(req_id, None)
 
     def _send_json(self, payload: dict) -> None:
         raw = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
         sock = self._sock
         if sock is None:
             raise RuntimeError("socket is not connected")
+
         with self._send_lock:
-            sock.sendall(raw)
+            try:
+                sock.sendall(raw)
+            except Exception as exc:
+                self._mark_transport_dead(str(exc), emit_status=True, emit_log=True)
+                raise
+
+    def _fail_pending(self, error_text: str) -> None:
+        with self._pending_lock:
+            queues = list(self._pending.values())
+            self._pending.clear()
+
+        marker = {"__transport_error__": True, "error": str(error_text or "connection closed")}
+        for q in queues:
+            try:
+                q.put_nowait(marker)
+            except Exception:
+                pass
+
+    def _mark_transport_dead(self, reason: str, emit_status: bool, emit_log: bool) -> None:
+        with self._state_lock:
+            sock = self._sock
+            was_alive = self._alive or sock is not None
+            self._sock = None
+            self._alive = False
+            self.session.connected = False
+            if reason:
+                self._fatal_error = str(reason)
+
+        if sock is not None:
+            try:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except Exception:
+                    pass
+                sock.close()
+            except Exception:
+                pass
+
+        self._fail_pending(reason or "connection closed")
+
+        if was_alive and not self._stop.is_set():
+            if emit_log and reason:
+                self.on_log(f"[pool] transport lost: {reason}")
+            if emit_status:
+                self.on_status("disconnected")
 
     def _reader_loop(self) -> None:
         while not self._stop.is_set():
@@ -277,10 +381,7 @@ class EthereumClassicPoolConnection:
 
                 chunk = sock.recv(4096)
                 if not chunk:
-                    self._alive = False
-                    self.session.connected = False
-                    if not self._stop.is_set():
-                        self.on_status("disconnected")
+                    self._mark_transport_dead("remote closed connection", emit_status=True, emit_log=True)
                     break
 
                 self._recv_buffer += chunk
@@ -296,12 +397,7 @@ class EthereumClassicPoolConnection:
                         continue
                     self._handle_message(msg)
             except Exception as exc:
-                self._alive = False
-                self.session.connected = False
-                self._fatal_error = str(exc)
-                if not self._stop.is_set():
-                    self.on_log(f"[pool] reader error: {exc}")
-                    self.on_status("error")
+                self._mark_transport_dead(str(exc), emit_status=True, emit_log=True)
                 break
 
     def _try_handle_pushed_work(self, msg: dict) -> bool:
@@ -309,6 +405,7 @@ class EthereumClassicPoolConnection:
             raw_id = msg.get("id")
             if raw_id not in (None, 0, "0"):
                 return False
+
             result = msg.get("result")
             if not isinstance(result, (list, tuple)) or len(result) < 3:
                 return False

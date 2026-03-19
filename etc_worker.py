@@ -79,7 +79,16 @@ class EthereumClassicMinerWorker:
         self.scanner = self._make_scanner()
         self._scanner_name = str(getattr(self.scanner, "name", "unknown"))
         self._scanner_real_hashing = bool(getattr(self.scanner, "is_real_hashing", False))
+    def _reset_runtime_state(self) -> None:
+        with self._work_lock:
+            self._current_pkg = None
+            self._prepared_work = None
+            self._nonce_cursor = 0
+            self._current_identity = ""
+            self._submitted_share_keys.clear()
 
+        self._hashrate = RollingHashrate(window_seconds=30.0)
+        self._last_hashrate_log_at = 0.0
     def _maybe_disable_backend_for_run(self, backend_name: str, exc: Exception) -> None:
         msg = str(exc)
         if backend_name == "opencl" and (
@@ -159,92 +168,139 @@ class EthereumClassicMinerWorker:
         self._stop.set()
 
     def run(self) -> None:
+        reconnect_enabled = bool(getattr(self.config, "reconnect_on_disconnect", True))
+        reconnect_initial_delay = max(0.5, float(getattr(self.config, "reconnect_initial_delay_s", 2.0)))
+        reconnect_max_delay = max(reconnect_initial_delay, float(getattr(self.config, "reconnect_max_delay_s", 30.0)))
+        reconnect_delay = reconnect_initial_delay
+
         self.on_status("starting")
+
         try:
-            self.client.connect()
-            self.on_status("running")
-
             while not self._stop.is_set():
-                pkg, work, identity = self._get_work_snapshot()
-                if pkg is None:
-                    if not self.client.alive and self.client.fatal_error:
-                        self.on_log(f"[worker] pool connection lost: {self.client.fatal_error}")
-                        break
-                    time.sleep(float(self.config.idle_sleep_s))
-                    continue
-
-                if work is None:
-                    work = self._prepare_current_work(pkg)
-                    identity = work_identity_from_pkg(pkg)
-
-                scan_count = self.config.scan_window_for_backend(self._scanner_name)
-                max_results = max(1, int(self.config.max_results_per_scan))
-                start_nonce = self._reserve_nonce_window(scan_count)
-
-                self.on_log(
-                    f"[scan] backend={self._scanner_name} job={work.job_id} epoch={work.epoch} "
-                    f"height={getattr(work, 'block_height', 0)} start_nonce={start_nonce:016x} count={scan_count}"
-                )
-
-                started_perf = time.perf_counter()
-                try:
-                    found = self.scanner.scan(
-                        work=work,
-                        start_nonce=start_nonce,
-                        count=scan_count,
-                        max_results=max_results,
-                    )
-                except Exception as exc:
-                    self.client.set_hashrate(0.0)
-                    self.on_log(f"[worker] scan error scanner={self._scanner_name}: {exc}")
-
-                    if self.config.allow_backend_fallbacks and self._runtime_failover(self._scanner_name):
+                if not self.client.alive:
+                    self._reset_runtime_state()
+                    try:
+                        self.client.connect()
+                        reconnect_delay = reconnect_initial_delay
+                        self.on_status("running")
+                    except Exception as exc:
+                        self.on_log(f"[worker] connect failed: {exc}")
+                        if not reconnect_enabled or self._stop.is_set():
+                            break
+                        self.on_status("reconnecting")
+                        if self._stop.wait(reconnect_delay):
+                            break
+                        reconnect_delay = min(reconnect_max_delay, reconnect_delay * 1.5)
                         continue
 
-                    time.sleep(max(0.1, float(self.config.idle_sleep_s)))
-                    continue
+                while not self._stop.is_set() and self.client.alive:
+                    pkg, work, identity = self._get_work_snapshot()
 
-                elapsed_s = max(0.000001, time.perf_counter() - started_perf)
-                finished_wall = time.time()
-                if self._scanner_real_hashing:
-                    self._hashrate.add_hashes(scan_count, now=finished_wall)
-                    hashrate_hs = self._hashrate.rate(now=finished_wall)
-                    self.client.set_hashrate(hashrate_hs)
-                    self._maybe_log_hashrate(hashrate_hs, scan_count, elapsed_s, finished_wall)
+                    if pkg is None:
+                        if not self.client.alive and self.client.fatal_error:
+                            break
+                        time.sleep(float(self.config.idle_sleep_s))
+                        continue
 
-                _, _, latest_identity = self._get_work_snapshot()
-                if latest_identity != identity:
-                    if found:
-                        self.on_log(f"[worker] stale result batch dropped for job={work.job_id} count={len(found)}")
-                    continue
+                    if work is None:
+                        work = self._prepare_current_work(pkg)
+                        identity = work_identity_from_pkg(pkg)
 
-                if not found:
-                    continue
+                    scan_count = self.config.scan_window_for_backend(self._scanner_name)
+                    max_results = max(1, int(self.config.max_results_per_scan))
+                    start_nonce = self._reserve_nonce_window(scan_count)
 
-                for share in found:
+                    self.on_log(
+                        f"[scan] backend={self._scanner_name} job={work.job_id} epoch={work.epoch} "
+                        f"height={getattr(work, 'block_height', 0)} start_nonce={start_nonce:016x} count={scan_count}"
+                    )
+
+                    started_perf = time.perf_counter()
+                    try:
+                        found = self.scanner.scan(
+                            work=work,
+                            start_nonce=start_nonce,
+                            count=scan_count,
+                            max_results=max_results,
+                        )
+                    except Exception as exc:
+                        self.client.set_hashrate(0.0)
+                        self.on_log(f"[worker] scan error scanner={self._scanner_name}: {exc}")
+
+                        if self.config.allow_backend_fallbacks and self._runtime_failover(self._scanner_name):
+                            continue
+
+                        time.sleep(max(0.1, float(self.config.idle_sleep_s)))
+                        continue
+
+                    elapsed_s = max(0.000001, time.perf_counter() - started_perf)
+                    finished_wall = time.time()
+                    if self._scanner_real_hashing:
+                        self._hashrate.add_hashes(scan_count, now=finished_wall)
+                        hashrate_hs = self._hashrate.rate(now=finished_wall)
+                        self.client.set_hashrate(hashrate_hs)
+                        self._maybe_log_hashrate(hashrate_hs, scan_count, elapsed_s, finished_wall)
+
                     _, _, latest_identity = self._get_work_snapshot()
                     if latest_identity != identity:
-                        self.on_log(f"[worker] stale share dropped job={work.job_id} nonce={share.nonce_hex}")
-                        break
-
-                    if self._is_duplicate_share(identity, share):
-                        self.on_log(
-                            f"[submit] skipped duplicate job={share.job_id} nonce={share.nonce_hex} backend={share.backend}"
-                        )
+                        if found:
+                            self.on_log(f"[worker] stale result batch dropped for job={work.job_id} count={len(found)}")
                         continue
 
-                    result = self.client.submit(share, pow_hash_hex=work.pow_hash_hex)
-                    if result.accepted:
-                        self.on_log(
-                            f"[submit] accepted backend={share.backend or self._scanner_name} job={share.job_id} "
-                            f"nonce={share.nonce_hex} mix={share.mix_digest_hex}"
-                        )
-                        self._mark_share_submitted(identity, share)
-                    else:
-                        self.on_log(
-                            f"[submit] rejected backend={share.backend or self._scanner_name} job={share.job_id} "
-                            f"nonce={share.nonce_hex} error={result.error or result.status}"
-                        )
+                    if not found:
+                        continue
+
+                    for share in found:
+                        if not self.client.alive:
+                            break
+
+                        _, _, latest_identity = self._get_work_snapshot()
+                        if latest_identity != identity:
+                            self.on_log(f"[worker] stale share dropped job={work.job_id} nonce={share.nonce_hex}")
+                            break
+
+                        if self._is_duplicate_share(identity, share):
+                            self.on_log(
+                                f"[submit] skipped duplicate job={share.job_id} nonce={share.nonce_hex} backend={share.backend}"
+                            )
+                            continue
+
+                        result = self.client.submit(share, pow_hash_hex=work.pow_hash_hex)
+                        if result.accepted:
+                            self.on_log(
+                                f"[submit] accepted backend={share.backend or self._scanner_name} job={share.job_id} "
+                                f"nonce={share.nonce_hex} mix={share.mix_digest_hex}"
+                            )
+                            self._mark_share_submitted(identity, share)
+                        else:
+                            self.on_log(
+                                f"[submit] rejected backend={share.backend or self._scanner_name} job={share.job_id} "
+                                f"nonce={share.nonce_hex} error={result.error or result.status}"
+                            )
+
+                if self._stop.is_set():
+                    break
+
+                reason = self.client.fatal_error or "connection lost"
+                self.client.set_hashrate(0.0)
+                self.on_log(f"[worker] pool connection lost: {reason}")
+
+                try:
+                    self.client.close()
+                except Exception:
+                    pass
+
+                if not reconnect_enabled:
+                    break
+
+                self.on_status("reconnecting")
+                self._reset_runtime_state()
+
+                if self._stop.wait(reconnect_delay):
+                    break
+
+                reconnect_delay = min(reconnect_max_delay, reconnect_delay * 1.5)
+
         finally:
             try:
                 self.client.close()
